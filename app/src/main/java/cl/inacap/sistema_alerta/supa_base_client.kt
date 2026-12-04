@@ -2,6 +2,7 @@ package cl.inacap.sistema_alerta
 
 import io.github.jan.supabase.createSupabaseClient
 import io.github.jan.supabase.postgrest.Postgrest
+import io.github.jan.supabase.realtime.Realtime
 import kotlinx.serialization.Serializable
 
 object SupabaseClientInstance {
@@ -11,15 +12,8 @@ object SupabaseClientInstance {
 
     ) {
         install(Postgrest)
+        install(Realtime)
     }
 }
 
-@Serializable
-data class UserDto(
-    val id: Int,
-    val username: String,
-    val password_hash: String,
-    val role: String,
-    val is_active: Boolean = true
-)
 

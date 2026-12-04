@@ -1,6 +1,8 @@
 package cl.inacap.sistema_alerta
 
 import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager as AndroidBluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -24,9 +26,20 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import cl.inacap.sistema_alerta.data.*
+import cl.inacap.sistema_alerta.data.bluetooth.BluetoothManager
+import cl.inacap.sistema_alerta.data.models.DeviceState
+import cl.inacap.sistema_alerta.data.models.SystemEventInsert
+import cl.inacap.sistema_alerta.data.models.UserDto
+import cl.inacap.sistema_alerta.data.models.UserInsertDto
+import cl.inacap.sistema_alerta.data.remote.SupabaseClient
+import cl.inacap.sistema_alerta.service.BridgeController
 import io.github.jan.supabase.postgrest.from
 import io.github.jan.supabase.postgrest.query.Columns
 import io.github.jan.supabase.postgrest.query.Order
+import io.github.jan.supabase.realtime.PostgresAction
+import io.github.jan.supabase.realtime.channel
+import io.github.jan.supabase.realtime.decodeRecord
+import io.github.jan.supabase.realtime.postgresChangeFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -34,13 +47,6 @@ import kotlinx.serialization.Serializable
 import org.mindrot.jbcrypt.BCrypt
 
 @Serializable
-data class UserInsertDto(
-    val username: String,
-    val password_hash: String,
-    val role: String,
-    val is_active: Boolean = true
-)
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,10 +82,13 @@ fun formatearFechaHora(isoTimestamp: String): String {
 @Composable
 fun DashboardScreen(userId: Int, username: String, role: String) {
     val esAdmin = role.equals("admin", ignoreCase = true)
+    val uidValido = if (userId != -1) userId else null
 
     var alertaProximidadActiva by remember { mutableStateOf(false) }
+    var sistemaArmado by remember { mutableStateOf(false) }
+    var ultimaDistanciaCm by remember { mutableStateOf<Int?>(null) }
     var dispositivoVinculado by remember { mutableStateOf(false) }
-    val nombreDispositivo = "HC-05_Alarma_IoT"
+    val nombreDispositivo = "GRUPO_E"
 
     var distanciaUmbral by remember { mutableFloatStateOf(50f) }
     var estadoConexionCloud by remember { mutableStateOf("Sin verificar") }
@@ -90,9 +99,31 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
 
     var eventos by remember { mutableStateOf<List<SystemEventDetailDto>>(emptyList()) }
     var cargandoHistorial by remember { mutableStateOf(false) }
+    var logsPuente by remember { mutableStateOf<List<String>>(emptyList()) }
 
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
+
+    val androidBtAdapter: BluetoothAdapter? = remember {
+        context.getSystemService(AndroidBluetoothManager::class.java)?.adapter
+    }
+    val btManager = remember {
+        BluetoothManager(
+            context = context,
+            bluetoothAdapter = androidBtAdapter
+        )
+    }
+    val bridgeController = remember {
+        BridgeController(
+            btManager = btManager,
+            scope = coroutineScope,
+            onLog = { mensaje ->
+                coroutineScope.launch(Dispatchers.Main) {
+                    logsPuente = (listOf(mensaje) + logsPuente).take(12)
+                }
+            }
+        )
+    }
 
     val permisoBluetoothLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -116,7 +147,7 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
         coroutineScope.launch {
             cargandoHistorial = true
             try {
-                eventos = SupabaseClientInstance.client
+                eventos = SupabaseClient.client
                     .from("system_events")
                     .select(
                         columns = Columns.raw("id, event_type, description, created_at, users(username, role)")
@@ -137,14 +168,15 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
         }
     }
 
-    fun registrarEvento(uid: Int?, tipo: String, descripcion: String) {
+    fun registrarEvento(uid: Int?, tipo: String, descripcion: String, distancia: Int? = ultimaDistanciaCm) {
         coroutineScope.launch {
             try {
-                SupabaseClientInstance.client.from("system_events").insert(
-                    SystemEventInsertDto(
-                        user_id = uid,
-                        event_type = tipo,
-                        description = descripcion
+                SupabaseClient.client.from("system_events").insert(
+                    SystemEventInsert(
+                        userId = uid,
+                        eventType = tipo,
+                        description = descripcion,
+                        distanceCm = distancia
                     )
                 )
 
@@ -167,6 +199,27 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
         }
     }
 
+    fun enviarComandoRemoto(comando: String, armada: Boolean, alarmaActiva: Boolean, tipoEvento: String, descripcion: String) {
+        coroutineScope.launch {
+            try {
+                SupabaseClient.client.from("device_state").update({
+                    set("current_command", comando)
+                    set("is_armed", armada)
+                    set("is_alarm_active", alarmaActiva)
+                    uidValido?.let { set("updated_by", it) }
+                }) {
+                    filter { eq("id", 1) }
+                }
+
+                sistemaArmado = armada
+                alertaProximidadActiva = alarmaActiva
+                registrarEvento(uidValido, tipoEvento, descripcion)
+            } catch (e: Exception) {
+                Toast.makeText(context, "Error al actualizar estado remoto: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         AlertaNotificationHelper.crearCanal(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -179,6 +232,42 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
             }
         }
         cargarHistorial()
+
+        try {
+            val estadoInicial = SupabaseClient.client
+                .from("device_state")
+                .select { filter { eq("id", 1) } }
+                .decodeSingleOrNull<DeviceState>()
+
+            if (estadoInicial != null) {
+                sistemaArmado = estadoInicial.isArmed
+                alertaProximidadActiva = estadoInicial.isAlarmActive
+                ultimaDistanciaCm = estadoInicial.lastDistanceCm
+            }
+
+            val canal = SupabaseClient.client.channel("ui-device-state")
+            val flujo = canal.postgresChangeFlow<PostgresAction.Update>(schema = "public") {
+                table = "device_state"
+            }
+            canal.subscribe()
+
+            flujo.collect { accion ->
+                val nuevoEstado = accion.decodeRecord<DeviceState>()
+                sistemaArmado = nuevoEstado.isArmed
+                alertaProximidadActiva = nuevoEstado.isAlarmActive
+                ultimaDistanciaCm = nuevoEstado.lastDistanceCm
+                cargarHistorial()
+            }
+        } catch (_: Exception) {
+            // Evita interrupciones si no hay red al iniciar
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            bridgeController.detenerPuente()
+            btManager.cerrar()
+        }
     }
 
     // Modal: Crear nuevo usuario
@@ -189,7 +278,7 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                 coroutineScope.launch {
                     try {
                         val hash = BCrypt.hashpw(nuevaPass, BCrypt.gensalt(10))
-                        SupabaseClientInstance.client.from("users").insert(
+                        SupabaseClient.client.from("users").insert(
                             UserInsertDto(
                                 username = nuevoUser.trim(),
                                 password_hash = hash,
@@ -198,7 +287,7 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                             )
                         )
                         registrarEvento(
-                            uid = if (userId != -1) userId else null,
+                            uid = uidValido,
                             tipo = "USUARIO_CREADO",
                             descripcion = "Admin ($username) creó usuario '$nuevoUser' con rol ${nuevoRol.uppercase()}"
                         )
@@ -220,14 +309,14 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
             onConfirmEliminar = { usuarioObjetivo ->
                 coroutineScope.launch {
                     try {
-                        SupabaseClientInstance.client
+                        SupabaseClient.client
                             .from("users")
                             .update({ set("is_active", false) }) {
                                 filter { eq("id", usuarioObjetivo.id) }
                             }
 
                         registrarEvento(
-                            uid = if (userId != -1) userId else null,
+                            uid = uidValido,
                             tipo = "USUARIO_DESACTIVADO",
                             descripcion = "Admin ($username) dio de baja lógica al usuario '${usuarioObjetivo.username}'"
                         )
@@ -269,6 +358,8 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                 }
 
                 OutlinedButton(onClick = {
+                    bridgeController.detenerPuente()
+                    btManager.cerrar()
                     val intent = Intent(context, LoginActivity::class.java)
                     context.startActivity(intent)
                     (context as? ComponentActivity)?.finish()
@@ -286,13 +377,13 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Control Operativo",
+                        text = "Control Operativo y Puente IoT",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Acción 1: Vincular Dispositivos
+                    // Acción 1: Vincular / Conectar Puente Bluetooth
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -305,11 +396,20 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = if (dispositivoVinculado) "Estado: VINCULADO" else "Estado: DESCONECTADO",
+                                text = if (dispositivoVinculado) "Puente: CONECTADO" else "Puente: DESCONECTADO",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (dispositivoVinculado) Color(0xFF2E7D32) else Color.Gray
                             )
+                            ultimaDistanciaCm?.let { dist ->
+                                Text(
+                                    text = "Última lectura HC-SR04: $dist cm",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
+
+
 
                         Button(
                             onClick = {
@@ -325,34 +425,57 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                                     }
 
                                     coroutineScope.launch {
-                                        val resultado = withContext(Dispatchers.IO) {
+                                        val validacion = withContext(Dispatchers.IO) {
                                             validarYConectarBluetooth(
                                                 context = context,
-                                                nombreEsperado = nombreDispositivo,
-                                                intentarSocketReal = false
+                                                nombreEsperado = nombreDispositivo
                                             )
                                         }
 
-                                        when (resultado) {
-                                            is BluetoothCheckResult.Vinculado -> {
-                                                dispositivoVinculado = true
-                                                registrarEvento(
-                                                    uid = if (userId != -1) userId else null,
-                                                    tipo = "DISPOSITIVO_VINCULADO",
-                                                    descripcion = "${resultado.detalle} por $username"
-                                                )
-                                                Toast.makeText(context, resultado.detalle, Toast.LENGTH_SHORT).show()
-                                            }
+                                        when (validacion) {
                                             is BluetoothCheckResult.Error -> {
                                                 dispositivoVinculado = false
-                                                Toast.makeText(context, resultado.mensaje, Toast.LENGTH_LONG).show()
+                                                Toast.makeText(
+                                                    context,
+                                                    validacion.mensaje,
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                                return@launch
+                                            }
+
+                                            is BluetoothCheckResult.Vinculado -> {
+                                                val conectado = withContext(Dispatchers.IO) {
+                                                    btManager.conectar(validacion.device)
+                                                }
+                                                dispositivoVinculado = conectado
+                                                if (conectado) {
+                                                    bridgeController.iniciarPuente()
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Puente SPP activo con $nombreDispositivo",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                    registrarEvento(
+                                                        uid = uidValido,
+                                                        tipo = "DISPOSITIVO_VINCULADO",
+                                                        descripcion = "Dispositivo $nombreDispositivo vinculado por $username"
+                                                    )
+                                                } else {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "No se pudo abrir el socket Bluetooth",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
                                             }
                                         }
                                     }
                                 } else {
+                                    bridgeController.detenerPuente()
+                                    btManager.cerrar()
                                     dispositivoVinculado = false
                                     registrarEvento(
-                                        uid = if (userId != -1) userId else null,
+                                        uid = uidValido,
                                         tipo = "DISPOSITIVO_DESVINCULADO",
                                         descripcion = "Dispositivo $nombreDispositivo desvinculado por $username"
                                     )
@@ -362,6 +485,7 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                         ) {
                             Text(if (dispositivoVinculado) "Desvincular" else "Vincular Dispositivo")
                         }
+
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -389,16 +513,104 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                         Switch(
                             checked = alertaProximidadActiva,
                             onCheckedChange = { nuevoEstado ->
-                                alertaProximidadActiva = nuevoEstado
+                                val comando = if (nuevoEstado) "A" else "0"
                                 val tipo = if (nuevoEstado) "ALERTA_PROXIMIDAD_ON" else "ALERTA_PROXIMIDAD_OFF"
                                 val desc = if (nuevoEstado) {
                                     "Activación manual | Distancia configurada: ${distanciaUmbral.toInt()} cm"
                                 } else {
                                     "Alerta de proximidad apagada por $username"
                                 }
-                                registrarEvento(if (userId != -1) userId else null, tipo, desc)
+                                enviarComandoRemoto(
+                                    comando = comando,
+                                    armada = sistemaArmado,
+                                    alarmaActiva = nuevoEstado,
+                                    tipoEvento = tipo,
+                                    descripcion = desc
+                                )
                             }
                         )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider()
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Acción 3: Comandos Remotos (ARMAR '1' / DESARMAR '0' / PÁNICO 'A')
+                    Text(
+                        text = "Estado del sistema: ${if (sistemaArmado) "ARMADO" else "DESARMADO"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                enviarComandoRemoto(
+                                    comando = "1",
+                                    armada = true,
+                                    alarmaActiva = false,
+                                    tipoEvento = "SISTEMA_ARMADO",
+                                    descripcion = "Sistema ARMADO remotamente por $username"
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Armar")
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                enviarComandoRemoto(
+                                    comando = "0",
+                                    armada = false,
+                                    alarmaActiva = false,
+                                    tipoEvento = "SISTEMA_DESARMADO",
+                                    descripcion = "Sistema DESARMADO remotamente por $username"
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Desarmar")
+                        }
+
+                        Button(
+                            onClick = {
+                                enviarComandoRemoto(
+                                    comando = "A",
+                                    armada = true,
+                                    alarmaActiva = true,
+                                    tipoEvento = "ALERTA_PROXIMIDAD_ON",
+                                    descripcion = "PÁNICO activado remotamente por $username"
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error
+                            ),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Pánico")
+                        }
+                    }
+
+                    if (logsPuente.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider()
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Tramas / Logs del Puente:",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        logsPuente.forEach { log ->
+                            Text(
+                                text = "• $log",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -447,13 +659,13 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                                     coroutineScope.launch {
                                         val inicio = System.currentTimeMillis()
                                         try {
-                                            SupabaseClientInstance.client
+                                            SupabaseClient.client
                                                 .from("users")
                                                 .select(columns = Columns.raw("id")) { limit(1) }
                                             val latencia = System.currentTimeMillis() - inicio
                                             estadoConexionCloud = "EN LÍNEA (${latencia} ms)"
                                             registrarEvento(
-                                                uid = if (userId != -1) userId else null,
+                                                uid = uidValido,
                                                 tipo = "VERIFICACION_CONEXION",
                                                 descripcion = "Conexión verificada por $username (${latencia} ms)"
                                             )
@@ -487,7 +699,7 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                         Button(
                             onClick = {
                                 registrarEvento(
-                                    uid = if (userId != -1) userId else null,
+                                    uid = uidValido,
                                     tipo = "CONFIG_DISTANCIA",
                                     descripcion = "Umbral ajustado a ${distanciaUmbral.toInt()} cm por $username"
                                 )
@@ -518,7 +730,7 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                                 onClick = {
                                     coroutineScope.launch {
                                         try {
-                                            val todos = SupabaseClientInstance.client
+                                            val todos = SupabaseClient.client
                                                 .from("users")
                                                 .select {
                                                     filter { eq("is_active", true) }

@@ -17,12 +17,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import cl.inacap.sistema_alerta.data.*
 import io.github.jan.supabase.postgrest.from
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.mindrot.jbcrypt.BCrypt
 
+import cl.inacap.sistema_alerta.data.models.UserDto
+
 private const val MAX_INTENTOS_FALLIDOS = 3
-private const val SEGUNDOS_BLOQUEO = 30
 
 class LoginActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,34 +47,26 @@ fun LoginScreen() {
     var isLoading by remember { mutableStateOf(false) }
 
     var intentosFallidos by remember { mutableIntStateOf(0) }
-    var segundosRestantesBloqueo by remember { mutableIntStateOf(0) }
+    var bloqueadoDefinitivamente by remember { mutableStateOf(false) }
     var mostrarDialogoRecuperar by remember { mutableStateOf(false) }
 
-    val bloqueado = segundosRestantesBloqueo > 0
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    // Cuenta regresiva cuando se alcanzan los 3 intentos fallidos
-    LaunchedEffect(segundosRestantesBloqueo) {
-        if (segundosRestantesBloqueo > 0) {
-            delay(1000L)
-            segundosRestantesBloqueo -= 1
-            if (segundosRestantesBloqueo == 0) {
-                intentosFallidos = 0
-            }
-        }
-    }
-
     fun registrarFalloLogin(usuarioIngresado: String, motivo: String) {
         intentosFallidos += 1
-        val restantes = MAX_INTENTOS_FALLIDOS - intentosFallidos
+        val alcanzoLimite = intentosFallidos >= MAX_INTENTOS_FALLIDOS
+        if (alcanzoLimite) {
+            bloqueadoDefinitivamente = true
+        }
+        val restantes = (MAX_INTENTOS_FALLIDOS - intentosFallidos).coerceAtLeast(0)
 
         coroutineScope.launch {
             try {
                 SupabaseClientInstance.client.from("system_events").insert(
                     SystemEventInsertDto(
                         user_id = null,
-                        event_type = if (intentosFallidos >= MAX_INTENTOS_FALLIDOS) "LOGIN_BLOQUEADO" else "LOGIN_FALLIDO",
+                        event_type = if (alcanzoLimite) "LOGIN_BLOQUEADO" else "LOGIN_FALLIDO",
                         description = "Intento fallido ($intentosFallidos/$MAX_INTENTOS_FALLIDOS) para '${usuarioIngresado.trim()}': $motivo"
                     )
                 )
@@ -83,11 +75,10 @@ fun LoginScreen() {
             }
         }
 
-        if (intentosFallidos >= MAX_INTENTOS_FALLIDOS) {
-            segundosRestantesBloqueo = SEGUNDOS_BLOQUEO
+        if (alcanzoLimite) {
             Toast.makeText(
                 context,
-                "Máximo de $MAX_INTENTOS_FALLIDOS intentos alcanzado. Espera $SEGUNDOS_BLOQUEO s.",
+                "Máximo de $MAX_INTENTOS_FALLIDOS intentos alcanzado. Acceso bloqueado: usa Recuperar contraseña.",
                 Toast.LENGTH_LONG
             ).show()
         } else {
@@ -138,13 +129,13 @@ fun LoginScreen() {
                             )
                         )
 
-                        // Reinicia el contador de fallos tras recuperar la clave
+                        // Desbloquea y reinicia el contador tras recuperar la contraseña
                         intentosFallidos = 0
-                        segundosRestantesBloqueo = 0
+                        bloqueadoDefinitivamente = false
                         username = usuarioObjetivo.username
                         password = ""
                         mostrarDialogoRecuperar = false
-                        Toast.makeText(context, "Contraseña actualizada. Ya puedes iniciar sesión.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "Contraseña actualizada y acceso desbloqueado.", Toast.LENGTH_LONG).show()
                     } catch (e: Exception) {
                         Toast.makeText(context, "Error al recuperar contraseña: ${e.message}", Toast.LENGTH_LONG).show()
                     }
@@ -178,7 +169,7 @@ fun LoginScreen() {
             onValueChange = { username = it },
             label = { Text("Usuario") },
             singleLine = true,
-            enabled = !bloqueado && !isLoading,
+            enabled = !bloqueadoDefinitivamente && !isLoading,
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -189,15 +180,15 @@ fun LoginScreen() {
             onValueChange = { password = it },
             label = { Text("Contraseña") },
             singleLine = true,
-            enabled = !bloqueado && !isLoading,
+            enabled = !bloqueadoDefinitivamente && !isLoading,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth()
         )
 
-        if (bloqueado) {
+        if (bloqueadoDefinitivamente) {
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Acceso bloqueado temporalmente por intentos fallidos (${segundosRestantesBloqueo}s)",
+                text = "Acceso bloqueado definitivamente tras $MAX_INTENTOS_FALLIDOS intentos fallidos. Usa la opción de recuperar contraseña para desbloquear.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
                 fontWeight = FontWeight.SemiBold
@@ -216,7 +207,7 @@ fun LoginScreen() {
 
         Button(
             onClick = {
-                if (bloqueado) return@Button
+                if (bloqueadoDefinitivamente) return@Button
 
                 if (username.isBlank() || password.isBlank()) {
                     Toast.makeText(context, "Complete todos los campos", Toast.LENGTH_SHORT).show()
@@ -241,7 +232,7 @@ fun LoginScreen() {
                             Toast.makeText(context, "Acceso denegado: Usuario desactivado", Toast.LENGTH_LONG).show()
                         } else if (BCrypt.checkpw(password, usuarioEncontrado.password_hash)) {
                             intentosFallidos = 0
-                            segundosRestantesBloqueo = 0
+                            bloqueadoDefinitivamente = false
 
                             SupabaseClientInstance.client.from("system_events").insert(
                                 SystemEventInsertDto(
@@ -270,7 +261,7 @@ fun LoginScreen() {
                     }
                 }
             },
-            enabled = !isLoading && !bloqueado,
+            enabled = !isLoading && !bloqueadoDefinitivamente,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(50.dp)
@@ -281,7 +272,7 @@ fun LoginScreen() {
                     modifier = Modifier.size(24.dp)
                 )
             } else {
-                Text(if (bloqueado) "Bloqueado (${segundosRestantesBloqueo}s)" else "Iniciar Sesión")
+                Text(if (bloqueadoDefinitivamente) "Acceso Bloqueado" else "Iniciar Sesión")
             }
         }
 
@@ -291,7 +282,10 @@ fun LoginScreen() {
             onClick = { mostrarDialogoRecuperar = true },
             enabled = !isLoading
         ) {
-            Text("¿Olvidaste tu contraseña? Recuperar")
+            Text(
+                text = if (bloqueadoDefinitivamente) "Recuperar contraseña (Desbloquear)" else "¿Olvidaste tu contraseña? Recuperar",
+                fontWeight = if (bloqueadoDefinitivamente) FontWeight.Bold else FontWeight.Normal
+            )
         }
     }
 }
