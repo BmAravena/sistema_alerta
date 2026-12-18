@@ -21,12 +21,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+enum class EstadoPuente { CONECTADO, RECONECTANDO, DESCONECTADO }
+
 class BridgeController(
     private val btManager: BluetoothManager,
     private val scope: CoroutineScope,
     private val onLog: (String) -> Unit,
     private val pendientesStore: PendingEventsStore,
-    private val onPendientesCambiaron: (Int) -> Unit = {}
+    private val onPendientesCambiaron: (Int) -> Unit = {},
+    private val onEstadoPuenteCambio: (EstadoPuente) -> Unit = {}
 ) {
     private val supabase = SupabaseClient.client
     private var jobBluetoothToCloud: Job? = null
@@ -45,6 +48,10 @@ class BridgeController(
         puenteActivo = true
         ultimoComandoEnviado = null
 
+        onEstadoPuenteCambio(
+            if (btManager.estaConectado()) EstadoPuente.CONECTADO else EstadoPuente.RECONECTANDO
+        )
+
         iniciarFlujoBluetooth()
         iniciarFlujoCloud()
         iniciarSyncPeriodico()
@@ -57,6 +64,8 @@ class BridgeController(
     private fun iniciarFlujoBluetooth() {
         jobBluetoothToCloud = scope.launch(Dispatchers.IO) {
             onLog("Puente activo: escuchando sensor HC-SR04...")
+            var desconexionReportada = false
+
             while (puenteActivo) {
                 val dev = dispositivo
                 if (dev == null) {
@@ -65,13 +74,19 @@ class BridgeController(
                 }
 
                 if (!btManager.estaConectado()) {
-                    onLog("Bluetooth desconectado. Reintentando...")
+                    if (!desconexionReportada) {
+                        onLog("Bluetooth desconectado. Reintentando cada ${RECONEXION_MS / 1000}s...")
+                        onEstadoPuenteCambio(EstadoPuente.RECONECTANDO)
+                        desconexionReportada = true
+                    }
                     val reconectado = btManager.conectar(dev)
                     if (!reconectado) {
                         delay(RECONEXION_MS)
                         continue
                     }
                     onLog("Bluetooth reconectado. Restaurando estado...")
+                    onEstadoPuenteCambio(EstadoPuente.CONECTADO)
+                    desconexionReportada = false
                     reenviarUltimoComandoRemoto()
                 }
 
@@ -89,6 +104,8 @@ class BridgeController(
                 } catch (e: Exception) {
                     onLog("Conexión Bluetooth interrumpida: ${e.message}")
                     btManager.cerrar()
+                    onEstadoPuenteCambio(EstadoPuente.RECONECTANDO)
+                    desconexionReportada = true
                     delay(RECONEXION_MS)
                 }
             }
@@ -96,31 +113,43 @@ class BridgeController(
     }
 
     // FLUJO 2: Escuchar ordenes remotas en Supabase (Realtime) -> Enviar al Arduino.
+    // Se re-suscribe automaticamente si el canal se cae (p. ej. internet por tethering BT).
     private fun iniciarFlujoCloud() {
         jobCloudToBluetooth = scope.launch(Dispatchers.IO) {
-            try {
+            while (puenteActivo) {
                 val canal = supabase.channel("puente-device-state")
-                val cambios = canal.postgresChangeFlow<PostgresAction.Update>(schema = "public") {
-                    table = "device_state"
-                }
-                canal.subscribe()
-                onLog("Suscrito a Supabase Realtime (device_state)")
+                try {
+                    val cambios = canal.postgresChangeFlow<PostgresAction.Update>(schema = "public") {
+                        table = "device_state"
+                    }
+                    canal.subscribe()
+                    onLog("Suscrito a Supabase Realtime (device_state)")
 
-                cambios.collect { accion ->
-                    val estado = accion.decodeRecord<DeviceState>()
-                    val cmd = estado.currentCommand.trim()
-                    if (cmd.isNotEmpty() && cmd != ultimoComandoEnviado) {
-                        ultimoComandoEnviado = cmd
-                        onLog("Nube -> Comando recibido: '$cmd'")
-                        if (!btManager.enviarComando(cmd)) {
-                            onLog("No se pudo enviar '$cmd' (socket caído); se reintentará al reconectar")
+                    cambios.collect { accion ->
+                        val estado = accion.decodeRecord<DeviceState>()
+                        val cmd = estado.currentCommand.trim()
+                        if (cmd.isNotEmpty() && cmd != ultimoComandoEnviado) {
+                            onLog("Nube -> Comando recibido: '$cmd'")
+                            if (btManager.enviarComando(cmd)) {
+                                ultimoComandoEnviado = cmd
+                            } else {
+                                ultimoComandoEnviado = null
+                                onLog("No se pudo enviar '$cmd' (socket caído); se reintentará al reconectar")
+                            }
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onLog("Error en Realtime: ${e.message}. Reintentando en ${REINTENTO_CLOUD_MS / 1000}s...")
+                } finally {
+                    try {
+                        canal.unsubscribe()
+                    } catch (_: Exception) {
+                    }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                onLog("Error en Realtime: ${e.message}")
+
+                if (puenteActivo) delay(REINTENTO_CLOUD_MS)
             }
         }
     }
@@ -184,8 +213,8 @@ class BridgeController(
             val cmd = estado?.currentCommand?.trim()
             if (cmd.isNullOrEmpty()) return
 
-            ultimoComandoEnviado = cmd
             val enviado = btManager.enviarComando(cmd)
+            ultimoComandoEnviado = if (enviado) cmd else null
             onLog("Estado reenviado al reconectar: '$cmd'${if (enviado) "" else " (falló)"}")
         } catch (e: Exception) {
             onLog("No se pudo leer device_state al reconectar: ${e.message}")
@@ -277,10 +306,12 @@ class BridgeController(
         jobBluetoothToCloud = null
         jobCloudToBluetooth = null
         jobSyncPeriodico = null
+        onEstadoPuenteCambio(EstadoPuente.DESCONECTADO)
     }
 
     companion object {
         private const val RECONEXION_MS = 4_000L
         private const val INTERVALO_SYNC_MS = 15_000L
+        private const val REINTENTO_CLOUD_MS = 5_000L
     }
 }

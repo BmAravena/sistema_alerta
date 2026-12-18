@@ -1,9 +1,24 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     id("com.google.devtools.ksp")
 
     kotlin("plugin.serialization") version "1.9.0" // Necesario para JSON
+}
+
+// Credenciales fuera del codigo fuente: se leen de local.properties (ignorado por git).
+val localProperties = Properties().apply {
+    val archivo = rootProject.file("local.properties")
+    if (archivo.exists()) {
+        archivo.inputStream().use { load(it) }
+    }
+}
+
+fun configString(nombre: String): String {
+    val valor = localProperties.getProperty(nombre, "")
+    return "\"" + valor.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 }
 
 android {
@@ -18,6 +33,9 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "1.0"
+
+        buildConfigField("String", "SUPABASE_URL", configString("SUPABASE_URL"))
+        buildConfigField("String", "SUPABASE_KEY", configString("SUPABASE_KEY"))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -36,6 +54,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

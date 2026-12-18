@@ -36,6 +36,7 @@ import cl.inacap.sistema_alerta.data.models.UserDto
 import cl.inacap.sistema_alerta.data.models.UserInsertDto
 import cl.inacap.sistema_alerta.data.remote.SupabaseClient
 import cl.inacap.sistema_alerta.service.BridgeController
+import cl.inacap.sistema_alerta.service.EstadoPuente
 import io.github.jan.supabase.postgrest.from
 import io.github.jan.supabase.postgrest.query.Columns
 import io.github.jan.supabase.postgrest.query.Order
@@ -43,7 +44,9 @@ import io.github.jan.supabase.realtime.PostgresAction
 import io.github.jan.supabase.realtime.channel
 import io.github.jan.supabase.realtime.decodeRecord
 import io.github.jan.supabase.realtime.postgresChangeFlow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -92,6 +95,7 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
     var sistemaArmado by remember { mutableStateOf(false) }
     var ultimaDistanciaCm by remember { mutableStateOf<Int?>(null) }
     var dispositivoVinculado by remember { mutableStateOf(false) }
+    var estadoPuente by remember { mutableStateOf(EstadoPuente.DESCONECTADO) }
     val nombreDispositivo = "grupo_e"
 
     var distanciaUmbral by remember { mutableFloatStateOf(50f) }
@@ -132,6 +136,11 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
             onPendientesCambiaron = { total ->
                 coroutineScope.launch(Dispatchers.Main) {
                     eventosPendientes = total
+                }
+            },
+            onEstadoPuenteCambio = { estado ->
+                coroutineScope.launch(Dispatchers.Main) {
+                    estadoPuente = estado
                 }
             }
         )
@@ -254,33 +263,45 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
         // Fail-safe: reintenta la cola local al abrir el panel (sin bloquear la UI).
         launch { bridgeController.sincronizarEventosPendientes() }
 
-        try {
-            val estadoInicial = SupabaseClient.client
-                .from("device_state")
-                .select { filter { eq("id", 1) } }
-                .decodeSingleOrNull<DeviceState>()
-
-            if (estadoInicial != null) {
-                sistemaArmado = estadoInicial.isArmed
-                alertaProximidadActiva = estadoInicial.isAlarmActive
-                ultimaDistanciaCm = estadoInicial.lastDistanceCm
-            }
-
+        // Realtime de la UI con reintento automatico ante cortes de red.
+        while (true) {
             val canal = SupabaseClient.client.channel("ui-device-state")
-            val flujo = canal.postgresChangeFlow<PostgresAction.Update>(schema = "public") {
-                table = "device_state"
-            }
-            canal.subscribe()
+            try {
+                val estadoInicial = SupabaseClient.client
+                    .from("device_state")
+                    .select { filter { eq("id", 1) } }
+                    .decodeSingleOrNull<DeviceState>()
 
-            flujo.collect { accion ->
-                val nuevoEstado = accion.decodeRecord<DeviceState>()
-                sistemaArmado = nuevoEstado.isArmed
-                alertaProximidadActiva = nuevoEstado.isAlarmActive
-                ultimaDistanciaCm = nuevoEstado.lastDistanceCm
+                if (estadoInicial != null) {
+                    sistemaArmado = estadoInicial.isArmed
+                    alertaProximidadActiva = estadoInicial.isAlarmActive
+                    ultimaDistanciaCm = estadoInicial.lastDistanceCm
+                }
+
+                val flujo = canal.postgresChangeFlow<PostgresAction.Update>(schema = "public") {
+                    table = "device_state"
+                }
+                canal.subscribe()
                 cargarHistorial()
+
+                flujo.collect { accion ->
+                    val nuevoEstado = accion.decodeRecord<DeviceState>()
+                    sistemaArmado = nuevoEstado.isArmed
+                    alertaProximidadActiva = nuevoEstado.isAlarmActive
+                    ultimaDistanciaCm = nuevoEstado.lastDistanceCm
+                    cargarHistorial()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Sin red o canal caido: se reintenta tras una pausa.
+            } finally {
+                try {
+                    canal.unsubscribe()
+                } catch (_: Exception) {
+                }
             }
-        } catch (_: Exception) {
-            // Evita interrupciones si no hay red al iniciar
+            delay(5_000L)
         }
     }
 
@@ -436,9 +457,17 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = if (dispositivoVinculado) "Puente: CONECTADO" else "Puente: DESCONECTADO",
+                                text = when (estadoPuente) {
+                                    EstadoPuente.CONECTADO -> "Puente: CONECTADO"
+                                    EstadoPuente.RECONECTANDO -> "Puente: RECONECTANDO..."
+                                    EstadoPuente.DESCONECTADO -> "Puente: DESCONECTADO"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (dispositivoVinculado) Color(0xFF2E7D32) else Color.Gray
+                                color = when (estadoPuente) {
+                                    EstadoPuente.CONECTADO -> Color(0xFF2E7D32)
+                                    EstadoPuente.RECONECTANDO -> Color(0xFFEF6C00)
+                                    EstadoPuente.DESCONECTADO -> Color.Gray
+                                }
                             )
                             ultimaDistanciaCm?.let { dist ->
                                 Text(
