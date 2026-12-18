@@ -64,7 +64,8 @@ class BluetoothManager(
         if (limpio.isEmpty()) return@withContext false
         try {
             val salida = outputStream ?: return@withContext false
-            salida.write(limpio.toByteArray(Charsets.UTF_8))
+            // Las tramas se delimitan por linea para el parser del Arduino.
+            salida.write((limpio + "\n").toByteArray(Charsets.UTF_8))
             salida.flush()
             true
         } catch (e: Exception) {

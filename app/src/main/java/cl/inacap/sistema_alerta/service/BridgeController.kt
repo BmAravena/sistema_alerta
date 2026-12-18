@@ -2,6 +2,8 @@ package cl.inacap.sistema_alerta.service
 
 import android.bluetooth.BluetoothDevice
 import cl.inacap.sistema_alerta.data.bluetooth.BluetoothManager
+import cl.inacap.sistema_alerta.data.bluetooth.SecureFrame
+import cl.inacap.sistema_alerta.data.bluetooth.SecureFrameCodec
 import cl.inacap.sistema_alerta.data.local.PendingEventsStore
 import cl.inacap.sistema_alerta.data.models.DeviceState
 import cl.inacap.sistema_alerta.data.models.SystemEventInsert
@@ -38,6 +40,8 @@ class BridgeController(
     private var ultimoComandoEnviado: String? = null
     private var dispositivo: BluetoothDevice? = null
     private val syncMutex = Mutex()
+    private var seqComando: Int = 0
+    private var ultimoSeqEvento: Int = pendientesStore.obtenerUltimoSeqEvento()
 
     @Volatile
     private var puenteActivo = false
@@ -47,6 +51,7 @@ class BridgeController(
         detenerPuente()
         puenteActivo = true
         ultimoComandoEnviado = null
+        seqComando = 0
 
         onEstadoPuenteCambio(
             if (btManager.estaConectado()) EstadoPuente.CONECTADO else EstadoPuente.RECONECTANDO
@@ -98,7 +103,10 @@ class BridgeController(
                         continue
                     }
                     onLog("Arduino -> $linea")
-                    procesarTramaArduino(linea)
+                    when (val frame = SecureFrameCodec.parse(linea)) {
+                        is SecureFrame.Invalido -> onLog("Trama rechazada (firma o formato inválido)")
+                        else -> procesarFrameArduino(frame)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -130,7 +138,7 @@ class BridgeController(
                         val cmd = estado.currentCommand.trim()
                         if (cmd.isNotEmpty() && cmd != ultimoComandoEnviado) {
                             onLog("Nube -> Comando recibido: '$cmd'")
-                            if (btManager.enviarComando(cmd)) {
+                            if (enviarComandoSeguro(cmd)) {
                                 ultimoComandoEnviado = cmd
                             } else {
                                 ultimoComandoEnviado = null
@@ -213,7 +221,7 @@ class BridgeController(
             val cmd = estado?.currentCommand?.trim()
             if (cmd.isNullOrEmpty()) return
 
-            val enviado = btManager.enviarComando(cmd)
+            val enviado = enviarComandoSeguro(cmd)
             ultimoComandoEnviado = if (enviado) cmd else null
             onLog("Estado reenviado al reconectar: '$cmd'${if (enviado) "" else " (falló)"}")
         } catch (e: Exception) {
@@ -221,28 +229,36 @@ class BridgeController(
         }
     }
 
-    private suspend fun procesarTramaArduino(linea: String) {
-        val partes = linea.split(",")
-        val tipoTrama = partes.firstOrNull()?.trim() ?: return
-
+    private suspend fun procesarFrameArduino(frame: SecureFrame) {
         try {
-            when (tipoTrama) {
-                "INTRUSION" -> {
-                    val distancia = partes.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
-                    subirEventoOEncolar(
-                        SystemEventInsert(
-                            userId = null,
-                            eventType = "ALERTA_INTRUSION",
-                            description = "Intrusión detectada por sensor a $distancia cm",
-                            distanceCm = distancia
+            when (frame) {
+                is SecureFrame.Evento -> {
+                    val seq = frame.seq
+                    val distancia = frame.distanciaCm
+
+                    if (seq > ultimoSeqEvento) {
+                        subirEventoOEncolar(
+                            SystemEventInsert(
+                                userId = null,
+                                eventType = "ALERTA_INTRUSION",
+                                description = "Intrusión detectada por sensor a $distancia cm",
+                                distanceCm = distancia
+                            )
                         )
-                    )
-                    actualizarEstadoRemoto(isArmed = true, isAlarmActive = true, distancia = distancia)
-                    sincronizarEventosPendientes()
+                        ultimoSeqEvento = seq
+                        pendientesStore.guardarUltimoSeqEvento(seq)
+                        actualizarEstadoRemoto(isArmed = true, isAlarmActive = true, distancia = distancia)
+                        sincronizarEventosPendientes()
+                    } else {
+                        onLog("Evento duplicado seq=$seq (ya procesado)")
+                    }
+
+                    // Confirmar recepcion para que el Arduino limpie su buffer EEPROM.
+                    enviarAck(seq)
                 }
 
-                "ESTADO" -> {
-                    val estado = partes.getOrNull(1)?.trim() ?: return
+                is SecureFrame.Estado -> {
+                    val estado = frame.estado
                     val armada = (estado == "ARMADO" || estado == "PANICO")
                     val alarmaActiva = (estado == "PANICO")
 
@@ -264,9 +280,34 @@ class BridgeController(
                         sincronizarEventosPendientes()
                     }
                 }
+
+                is SecureFrame.Ack -> {
+                    // El Arduino no envia ACK de comandos en este protocolo.
+                }
+
+                is SecureFrame.Comando -> {
+                    // Un comando no deberia llegar desde el Arduino.
+                }
+
+                SecureFrame.Invalido -> {
+                    onLog("Trama rechazada")
+                }
             }
         } catch (e: Exception) {
             onLog("Error procesando trama: ${e.message}")
+        }
+    }
+
+    private suspend fun enviarComandoSeguro(comando: String): Boolean {
+        seqComando++
+        if (seqComando > 65535) seqComando = 1
+        val trama = SecureFrameCodec.encodeCommand(seqComando, comando)
+        return btManager.enviarComando(trama)
+    }
+
+    private suspend fun enviarAck(seq: Int) {
+        if (!btManager.enviarComando(SecureFrameCodec.encodeAck(seq))) {
+            onLog("No se pudo enviar ACK seq=$seq")
         }
     }
 

@@ -36,6 +36,7 @@ android {
 
         buildConfigField("String", "SUPABASE_URL", configString("SUPABASE_URL"))
         buildConfigField("String", "SUPABASE_KEY", configString("SUPABASE_KEY"))
+        buildConfigField("String", "BT_HMAC_KEY", configString("BT_HMAC_KEY"))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -10,3 +10,7 @@ sdk.dir=/ruta/a/Android/Sdk
 # Credenciales de Supabase (se inyectan en la app via BuildConfig).
 SUPABASE_URL=https://tu-proyecto.supabase.co
 SUPABASE_KEY=tu_publishable_key
+
+# Clave compartida para firmar tramas Bluetooth (HMAC-SHA256 truncado).
+# Debe ser identica en arduino/sistema_seguridad/secreto.h
+BT_HMAC_KEY=cambia_esta_clave_hmac_compartida
