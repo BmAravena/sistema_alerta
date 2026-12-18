@@ -59,22 +59,32 @@ class BluetoothManager(
         }
     }
 
-    suspend fun enviarComando(comando: String) = withContext(Dispatchers.IO) {
+    suspend fun enviarComando(comando: String): Boolean = withContext(Dispatchers.IO) {
         val limpio = comando.trim()
-        if (limpio.isEmpty()) return@withContext
+        if (limpio.isEmpty()) return@withContext false
         try {
-            outputStream?.write(limpio.toByteArray(Charsets.UTF_8))
-            outputStream?.flush()
+            val salida = outputStream ?: return@withContext false
+            // Las tramas se delimitan por linea para el parser del Arduino.
+            salida.write((limpio + "\n").toByteArray(Charsets.UTF_8))
+            salida.flush()
+            true
         } catch (e: Exception) {
             e.printStackTrace()
+            // Si falla el envio el socket quedo inservible: se cierra para
+            // que el puente detecte la caida y vuelva a conectar.
+            cerrar()
+            false
         }
     }
 
     suspend fun leerLinea(): String? = withContext(Dispatchers.IO) {
-        return@withContext try {
+        try {
             reader?.readLine()?.trim()
         } catch (e: Exception) {
-            null
+            e.printStackTrace()
+            // Un fallo de lectura implica socket muerto; se cierra para forzar reconexion.
+            cerrar()
+            throw e
         }
     }
 

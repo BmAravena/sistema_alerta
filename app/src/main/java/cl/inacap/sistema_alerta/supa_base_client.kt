@@ -1,19 +1,11 @@
 package cl.inacap.sistema_alerta
 
-import io.github.jan.supabase.createSupabaseClient
-import io.github.jan.supabase.postgrest.Postgrest
-import io.github.jan.supabase.realtime.Realtime
-import kotlinx.serialization.Serializable
+import cl.inacap.sistema_alerta.data.remote.SupabaseClient
 
+/**
+ * Alias historico. Delega en el cliente unico de data.remote para no
+ * duplicar la configuracion ni las credenciales (inyectadas via BuildConfig).
+ */
 object SupabaseClientInstance {
-    val client = createSupabaseClient(
-        supabaseUrl = "https://bsuxatfbsjjtubfifbfb.supabase.co",
-        supabaseKey = "sb_publishable_qVROrRwSzECznHzG_Ub7Dw_tJKuGKpQ"
-
-    ) {
-        install(Postgrest)
-        install(Realtime)
-    }
+    val client = SupabaseClient.client
 }
-
-

@@ -1,0 +1,16 @@
+# Plantilla de local.properties
+# Copia este archivo a local.properties y completa los valores reales.
+# local.properties NO se sube a git (contiene rutas y credenciales locales).
+
+# Ruta del Android SDK en tu maquina (Android Studio suele generarla).
+# En Windows, escapa los dos puntos y las barras invertidas, por ejemplo:
+# sdk.dir=C\:\\Users\\tu_usuario\\AppData\\Local\\Android\\Sdk
+sdk.dir=/ruta/a/Android/Sdk
+
+# Credenciales de Supabase (se inyectan en la app via BuildConfig).
+SUPABASE_URL=https://tu-proyecto.supabase.co
+SUPABASE_KEY=tu_publishable_key
+
+# Clave compartida para firmar tramas Bluetooth (HMAC-SHA256 truncado).
+# Debe ser identica en arduino/sistema_seguridad/secreto.h
+BT_HMAC_KEY=cambia_esta_clave_hmac_compartida

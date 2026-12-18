@@ -5,6 +5,8 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager as AndroidBluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -27,12 +29,14 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import cl.inacap.sistema_alerta.data.*
 import cl.inacap.sistema_alerta.data.bluetooth.BluetoothManager
+import cl.inacap.sistema_alerta.data.local.PendingEventsStore
 import cl.inacap.sistema_alerta.data.models.DeviceState
 import cl.inacap.sistema_alerta.data.models.SystemEventInsert
 import cl.inacap.sistema_alerta.data.models.UserDto
 import cl.inacap.sistema_alerta.data.models.UserInsertDto
 import cl.inacap.sistema_alerta.data.remote.SupabaseClient
 import cl.inacap.sistema_alerta.service.BridgeController
+import cl.inacap.sistema_alerta.service.EstadoPuente
 import io.github.jan.supabase.postgrest.from
 import io.github.jan.supabase.postgrest.query.Columns
 import io.github.jan.supabase.postgrest.query.Order
@@ -40,7 +44,9 @@ import io.github.jan.supabase.realtime.PostgresAction
 import io.github.jan.supabase.realtime.channel
 import io.github.jan.supabase.realtime.decodeRecord
 import io.github.jan.supabase.realtime.postgresChangeFlow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -82,13 +88,15 @@ fun formatearFechaHora(isoTimestamp: String): String {
 @Composable
 fun DashboardScreen(userId: Int, username: String, role: String) {
     val esAdmin = role.equals("admin", ignoreCase = true)
+    val esPuente = role.equals("puente", ignoreCase = true)
     val uidValido = if (userId != -1) userId else null
 
     var alertaProximidadActiva by remember { mutableStateOf(false) }
     var sistemaArmado by remember { mutableStateOf(false) }
     var ultimaDistanciaCm by remember { mutableStateOf<Int?>(null) }
     var dispositivoVinculado by remember { mutableStateOf(false) }
-    val nombreDispositivo = "GRUPO_E"
+    var estadoPuente by remember { mutableStateOf(EstadoPuente.DESCONECTADO) }
+    val nombreDispositivo = "grupo_e"
 
     var distanciaUmbral by remember { mutableFloatStateOf(50f) }
     var estadoConexionCloud by remember { mutableStateOf("Sin verificar") }
@@ -100,9 +108,11 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
     var eventos by remember { mutableStateOf<List<SystemEventDetailDto>>(emptyList()) }
     var cargandoHistorial by remember { mutableStateOf(false) }
     var logsPuente by remember { mutableStateOf<List<String>>(emptyList()) }
+    var eventosPendientes by remember { mutableIntStateOf(0) }
 
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
+    val pendientesStore = remember { PendingEventsStore(context) }
 
     val androidBtAdapter: BluetoothAdapter? = remember {
         context.getSystemService(AndroidBluetoothManager::class.java)?.adapter
@@ -120,6 +130,17 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
             onLog = { mensaje ->
                 coroutineScope.launch(Dispatchers.Main) {
                     logsPuente = (listOf(mensaje) + logsPuente).take(12)
+                }
+            },
+            pendientesStore = pendientesStore,
+            onPendientesCambiaron = { total ->
+                coroutineScope.launch(Dispatchers.Main) {
+                    eventosPendientes = total
+                }
+            },
+            onEstadoPuenteCambio = { estado ->
+                coroutineScope.launch(Dispatchers.Main) {
+                    estadoPuente = estado
                 }
             }
         )
@@ -170,15 +191,14 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
 
     fun registrarEvento(uid: Int?, tipo: String, descripcion: String, distancia: Int? = ultimaDistanciaCm) {
         coroutineScope.launch {
+            val evento = SystemEventInsert(
+                userId = uid,
+                eventType = tipo,
+                description = descripcion,
+                distanceCm = distancia
+            )
             try {
-                SupabaseClient.client.from("system_events").insert(
-                    SystemEventInsert(
-                        userId = uid,
-                        eventType = tipo,
-                        description = descripcion,
-                        distanceCm = distancia
-                    )
-                )
+                SupabaseClient.client.from("system_events").insert(evento)
 
                 if (tipo == "ALERTA_INTRUSION" || tipo == "ALERTA_PROXIMIDAD_ON") {
                     AlertaNotificationHelper.mostrarNotificacionAlerta(
@@ -194,7 +214,14 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
 
                 cargarHistorial()
             } catch (e: Exception) {
-                Toast.makeText(context, "Error al registrar: ${e.message}", Toast.LENGTH_SHORT).show()
+                // Fail-safe: el evento no se pierde si no hay red.
+                pendientesStore.agregar(evento)
+                eventosPendientes = pendientesStore.contar()
+                Toast.makeText(
+                    context,
+                    "Sin conexión: evento guardado localmente para sincronizar",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -233,38 +260,71 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
         }
         cargarHistorial()
 
-        try {
-            val estadoInicial = SupabaseClient.client
-                .from("device_state")
-                .select { filter { eq("id", 1) } }
-                .decodeSingleOrNull<DeviceState>()
+        // Fail-safe: reintenta la cola local al abrir el panel (sin bloquear la UI).
+        launch { bridgeController.sincronizarEventosPendientes() }
 
-            if (estadoInicial != null) {
-                sistemaArmado = estadoInicial.isArmed
-                alertaProximidadActiva = estadoInicial.isAlarmActive
-                ultimaDistanciaCm = estadoInicial.lastDistanceCm
-            }
-
+        // Realtime de la UI con reintento automatico ante cortes de red.
+        while (true) {
             val canal = SupabaseClient.client.channel("ui-device-state")
-            val flujo = canal.postgresChangeFlow<PostgresAction.Update>(schema = "public") {
-                table = "device_state"
-            }
-            canal.subscribe()
+            try {
+                val estadoInicial = SupabaseClient.client
+                    .from("device_state")
+                    .select { filter { eq("id", 1) } }
+                    .decodeSingleOrNull<DeviceState>()
 
-            flujo.collect { accion ->
-                val nuevoEstado = accion.decodeRecord<DeviceState>()
-                sistemaArmado = nuevoEstado.isArmed
-                alertaProximidadActiva = nuevoEstado.isAlarmActive
-                ultimaDistanciaCm = nuevoEstado.lastDistanceCm
+                if (estadoInicial != null) {
+                    sistemaArmado = estadoInicial.isArmed
+                    alertaProximidadActiva = estadoInicial.isAlarmActive
+                    ultimaDistanciaCm = estadoInicial.lastDistanceCm
+                }
+
+                val flujo = canal.postgresChangeFlow<PostgresAction.Update>(schema = "public") {
+                    table = "device_state"
+                }
+                canal.subscribe()
                 cargarHistorial()
+
+                flujo.collect { accion ->
+                    val nuevoEstado = accion.decodeRecord<DeviceState>()
+                    sistemaArmado = nuevoEstado.isArmed
+                    alertaProximidadActiva = nuevoEstado.isAlarmActive
+                    ultimaDistanciaCm = nuevoEstado.lastDistanceCm
+                    cargarHistorial()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Sin red o canal caido: se reintenta tras una pausa.
+            } finally {
+                try {
+                    canal.unsubscribe()
+                } catch (_: Exception) {
+                }
             }
-        } catch (_: Exception) {
-            // Evita interrupciones si no hay red al iniciar
+            delay(5_000L)
         }
     }
 
     DisposableEffect(Unit) {
+        val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
+        val callbackRed = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                // Al recuperar red, se reintenta subir lo pendiente.
+                coroutineScope.launch {
+                    bridgeController.sincronizarEventosPendientes()
+                }
+            }
+        }
+        try {
+            connectivityManager?.registerDefaultNetworkCallback(callbackRed)
+        } catch (_: Exception) {
+        }
+
         onDispose {
+            try {
+                connectivityManager?.unregisterNetworkCallback(callbackRed)
+            } catch (_: Exception) {
+            }
             bridgeController.detenerPuente()
             btManager.cerrar()
         }
@@ -377,13 +437,14 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Control Operativo y Puente IoT",
+                        text = if (esPuente) "Puente IoT Bluetooth" else "Control Operativo",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Acción 1: Vincular / Conectar Puente Bluetooth
+                    // Acción 1: Vincular / Conectar Puente Bluetooth (solo rol "puente")
+                    if (esPuente) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -396,9 +457,17 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = if (dispositivoVinculado) "Puente: CONECTADO" else "Puente: DESCONECTADO",
+                                text = when (estadoPuente) {
+                                    EstadoPuente.CONECTADO -> "Puente: CONECTADO"
+                                    EstadoPuente.RECONECTANDO -> "Puente: RECONECTANDO..."
+                                    EstadoPuente.DESCONECTADO -> "Puente: DESCONECTADO"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (dispositivoVinculado) Color(0xFF2E7D32) else Color.Gray
+                                color = when (estadoPuente) {
+                                    EstadoPuente.CONECTADO -> Color(0xFF2E7D32)
+                                    EstadoPuente.RECONECTANDO -> Color(0xFFEF6C00)
+                                    EstadoPuente.DESCONECTADO -> Color.Gray
+                                }
                             )
                             ultimaDistanciaCm?.let { dist ->
                                 Text(
@@ -449,7 +518,7 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                                                 }
                                                 dispositivoVinculado = conectado
                                                 if (conectado) {
-                                                    bridgeController.iniciarPuente()
+                                                    bridgeController.iniciarPuente(validacion.device)
                                                     Toast.makeText(
                                                         context,
                                                         "Puente SPP activo con $nombreDispositivo",
@@ -486,6 +555,35 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                             Text(if (dispositivoVinculado) "Desvincular" else "Vincular Dispositivo")
                         }
 
+                    }
+                    } // fin bloque rol puente
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Eventos pendientes: $eventosPendientes",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (eventosPendientes > 0) {
+                                Color(0xFFC62828)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                coroutineScope.launch {
+                                    bridgeController.sincronizarEventosPendientes()
+                                }
+                            },
+                            enabled = eventosPendientes > 0
+                        ) {
+                            Text("Sincronizar")
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -595,7 +693,7 @@ fun DashboardScreen(userId: Int, username: String, role: String) {
                         }
                     }
 
-                    if (logsPuente.isNotEmpty()) {
+                    if (esPuente && logsPuente.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider()
                         Spacer(modifier = Modifier.height(8.dp))
@@ -866,20 +964,30 @@ fun CrearUsuarioDialog(
                     )
                 }
                 Text("Rol asignado:", style = MaterialTheme.typography.labelMedium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(
-                        selected = rolSeleccionado == "operador",
-                        onClick = { rolSeleccionado = "operador" },
-                        enabled = !verificando
-                    )
-                    Text("Operador")
-                    Spacer(modifier = Modifier.width(16.dp))
-                    RadioButton(
-                        selected = rolSeleccionado == "admin",
-                        onClick = { rolSeleccionado = "admin" },
-                        enabled = !verificando
-                    )
-                    Text("Admin")
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = rolSeleccionado == "operador",
+                            onClick = { rolSeleccionado = "operador" },
+                            enabled = !verificando
+                        )
+                        Text("Operador")
+                        Spacer(modifier = Modifier.width(16.dp))
+                        RadioButton(
+                            selected = rolSeleccionado == "admin",
+                            onClick = { rolSeleccionado = "admin" },
+                            enabled = !verificando
+                        )
+                        Text("Admin")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = rolSeleccionado == "puente",
+                            onClick = { rolSeleccionado = "puente" },
+                            enabled = !verificando
+                        )
+                        Text("Puente")
+                    }
                 }
             }
         },
